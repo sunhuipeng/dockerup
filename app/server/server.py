@@ -16,10 +16,11 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
-APP_VERSION = "1.0.8"
+APP_VERSION = "1.1.0"
 
 # 与原始 shell 脚本保持一致的 compose 文件探测顺序
 COMPOSE_CANDIDATES = [
@@ -33,11 +34,50 @@ DEFAULT_BASE_PATH = "/vol1/1000/docker"
 MAX_TASK_LINES = 4000
 MAX_TASKS_KEPT = 40
 
+# 状态查询线程池：按需创建，空闲一段时间后释放
+STATE_POOL_WORKERS = 6
+STATE_POOL_IDLE_SEC = 180
+STATE_POOL_CHECK_SEC = 30
+
 # docker 报错：The container name "/xxx" is already in use by container "abc..."
 CONFLICT_RE = re.compile(
     r'container name\s*"?/?(?P<name>[A-Za-z0-9][A-Za-z0-9_.-]*)"?\s*is already in use by container',
     re.I,
 )
+
+
+class StatePool(object):
+    """状态查询线程池：首次使用时创建，连续空闲 3 分钟后自动释放。"""
+
+    def __init__(self, max_workers=STATE_POOL_WORKERS):
+        self.max_workers = max_workers
+        self.executor = None
+        self.last_used = 0.0
+        self.lock = threading.Lock()
+        threading.Thread(target=self._reap, name="dockerup-state-reaper", daemon=True).start()
+
+    def submit(self, fn, *args):
+        with self.lock:
+            if self.executor is None:
+                self.executor = ThreadPoolExecutor(
+                    max_workers=self.max_workers, thread_name_prefix="dockerup-state"
+                )
+            self.last_used = time.monotonic()
+            return self.executor.submit(fn, *args)
+
+    def _reap(self):
+        while True:
+            time.sleep(STATE_POOL_CHECK_SEC)
+            self.release_if_idle()
+
+    def release_if_idle(self):
+        with self.lock:
+            if self.executor is not None and time.monotonic() - self.last_used > STATE_POOL_IDLE_SEC:
+                self.executor.shutdown(wait=False)
+                self.executor = None
+
+
+STATE_POOL = StatePool()
 
 
 # ---------------------------------------------------------------------------
@@ -357,7 +397,28 @@ class ProjectScanner(object):
             )
         return result
 
-    def scan(self):
+    def project_jobs(self):
+        """枚举根目录下的项目，返回 (name, dir, compose_path, compose_name) 列表。"""
+        base_path = self.settings.get("base_path") or DEFAULT_BASE_PATH
+        jobs = []
+        if not os.path.isdir(base_path) or not os.access(base_path, os.R_OK):
+            return base_path, jobs
+        try:
+            entries = sorted(os.listdir(base_path))
+        except Exception:  # noqa: BLE001
+            return base_path, jobs
+        for name in entries:
+            if name.startswith("."):
+                continue
+            project_dir = os.path.join(base_path, name)
+            if not os.path.isdir(project_dir):
+                continue
+            compose_path, compose_name = find_compose_file(project_dir)
+            jobs.append((name, project_dir, compose_path, compose_name))
+        return base_path, jobs
+
+    def scan(self, include_state=True):
+        """扫描项目列表。include_state=False 时只返回骨架，状态由 /api/states 异步补齐。"""
         base_path = self.settings.get("base_path") or DEFAULT_BASE_PATH
         result = {
             "base_path": base_path,
@@ -374,21 +435,9 @@ class ProjectScanner(object):
             result["error"] = "根目录无读取权限"
             return result
 
-        try:
-            entries = sorted(os.listdir(base_path))
-        except Exception as exc:  # noqa: BLE001
-            result["error"] = "读取目录失败: %s" % exc
-            return result
-
-        projects = []
-        for name in entries:
-            if name.startswith("."):
-                continue
-            project_dir = os.path.join(base_path, name)
-            if not os.path.isdir(project_dir):
-                continue
-
-            compose_path, compose_name = find_compose_file(project_dir)
+        base_path, jobs = self.project_jobs()
+        items = []
+        for name, project_dir, compose_path, compose_name in jobs:
             item = {
                 "name": name,
                 "path": project_dir,
@@ -401,16 +450,34 @@ class ProjectScanner(object):
                 "unmanaged": False,
                 "state_ok": False,
                 "state_error": "",
+                "state_pending": bool(compose_path) and not include_state,
                 "mtime": 0,
             }
-
             try:
                 item["mtime"] = int(os.path.getmtime(project_dir))
             except Exception:
                 pass
+            items.append((item, project_dir, compose_path))
 
-            if compose_path:
-                state = self.project_state(project_dir, compose_path)
+        if include_state:
+            # 并发查询各项目状态，汇总时按项目顺序回填
+            futures = []
+            for item, project_dir, compose_path in items:
+                if compose_path:
+                    futures.append(
+                        (item, STATE_POOL.submit(self.project_state, project_dir, compose_path))
+                    )
+            for item, future in futures:
+                try:
+                    state = future.result(timeout=90)
+                except Exception as exc:  # noqa: BLE001
+                    state = {
+                        "ok": False,
+                        "error": str(exc)[:200],
+                        "containers": [],
+                        "running": 0,
+                        "total": 0,
+                    }
                 item["containers"] = state["containers"]
                 item["running"] = state["running"]
                 item["total"] = state["total"]
@@ -418,9 +485,37 @@ class ProjectScanner(object):
                 item["state_ok"] = state["ok"]
                 item["state_error"] = state["error"]
 
-            projects.append(item)
+        result["projects"] = [item for item, _, _ in items]
+        return result
 
-        result["projects"] = projects
+    def states(self):
+        """只查询各项目的容器状态，供前端渐进加载使用。"""
+        _, jobs = self.project_jobs()
+        futures = []
+        for name, project_dir, compose_path, _ in jobs:
+            if compose_path:
+                futures.append((name, STATE_POOL.submit(self.project_state, project_dir, compose_path)))
+
+        result = {}
+        for name, future in futures:
+            try:
+                state = future.result(timeout=90)
+            except Exception as exc:  # noqa: BLE001
+                state = {
+                    "ok": False,
+                    "error": str(exc)[:200],
+                    "containers": [],
+                    "running": 0,
+                    "total": 0,
+                }
+            result[name] = {
+                "ok": state["ok"],
+                "error": state["error"],
+                "containers": state["containers"],
+                "running": state["running"],
+                "total": state["total"],
+                "unmanaged": state.get("unmanaged", False),
+            }
         return result
 
 
@@ -969,6 +1064,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/bootstrap":
             return self._json(self._bootstrap())
 
+        if path == "/api/states":
+            return self._json({"ok": True, "states": ctx.scanner.states()})
+
         if path == "/api/task":
             task_id = (query.get("id") or [""])[0]
             offset = (query.get("offset") or ["0"])[0]
@@ -1055,7 +1153,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _bootstrap(self):
         ctx = self.ctx
-        data = ctx.scanner.scan()
+        # 首屏只做本地目录扫描，容器状态由前端再请求 /api/states 异步补齐
+        data = ctx.scanner.scan(include_state=False)
         return {
             "ok": True,
             "version": APP_VERSION,

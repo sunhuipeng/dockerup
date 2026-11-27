@@ -16,6 +16,7 @@
     logsContainer: "",
     ymlProject: "",
     autoTimer: null,
+    scanSeq: 0,
     busy: {}
   };
 
@@ -73,18 +74,56 @@
   /* ---------------- 加载与渲染 ---------------- */
 
   function load(silent) {
+    var seq = ++state.scanSeq;
     if (!silent) {
       $("basePath").textContent = "正在加载…";
     }
     return request("api/bootstrap")
       .then(function (data) {
+        if (seq !== state.scanSeq) return;
         state.boot = data;
         render();
+        return fetchStates(seq);
       })
       .catch(function (err) {
+        if (seq !== state.scanSeq) return;
         $("basePath").textContent = "无法连接后端服务";
         $("projectGrid").innerHTML = "";
         showEmpty("连接失败", err.message + "。请尝试在应用中心停止后重新启动本应用。", false);
+      });
+  }
+
+  /* 异步补齐容器状态：只应用最新一次扫描的结果，避免覆盖新数据 */
+  function fetchStates(seq) {
+    return request("api/states")
+      .then(function (data) {
+        if (seq !== state.scanSeq || !state.boot) return;
+        var projects = state.boot.scan.projects || [];
+        var states = data.states || {};
+        var changed = false;
+        projects.forEach(function (p) {
+          var s = states[p.name];
+          if (!s) return;
+          p.containers = s.containers || [];
+          p.running = s.running || 0;
+          p.total = s.total || 0;
+          p.unmanaged = !!s.unmanaged;
+          p.state_ok = !!s.ok;
+          p.state_error = s.error || "";
+          p.state_pending = false;
+          changed = true;
+        });
+        if (changed) render();
+      })
+      .catch(function (err) {
+        if (seq !== state.scanSeq || !state.boot) return;
+        (state.boot.scan.projects || []).forEach(function (p) {
+          if (!p.state_pending) return;
+          p.state_pending = false;
+          p.state_ok = false;
+          p.state_error = err.message;
+        });
+        render();
       });
   }
 
@@ -108,7 +147,8 @@
     $("statProjectsSub").textContent = withCompose.length + " 个包含 compose 配置";
 
     $("statRunning").textContent = runningContainers;
-    $("statRunningSub").textContent = "共 " + totalContainers + " 个容器";
+    var pendingCount = projects.filter(function (p) { return p.state_pending; }).length;
+    $("statRunningSub").textContent = (pendingCount ? "状态查询中 · " : "共 ") + totalContainers + " 个容器";
 
     var docker = boot.docker || {};
     if (docker.ok) {
@@ -218,7 +258,12 @@
 
     if (!list.length) {
       grid.innerHTML = "";
-      showEmpty("没有匹配的项目", "换个筛选条件或搜索关键词试试。", false);
+      var hasPending = (scan.projects || []).some(function (p) { return p.state_pending; });
+      showEmpty(
+        hasPending ? "正在查询容器状态" : "没有匹配的项目",
+        hasPending ? "容器状态加载完成后会自动更新列表。" : "换个筛选条件或搜索关键词试试。",
+        false
+      );
       return;
     }
 
@@ -244,6 +289,7 @@
 
   function statusOf(p) {
     if (!p.has_compose) return { cls: "invalid", badge: "badge-warn", text: "无 compose 配置" };
+    if (p.state_pending) return { cls: "pending", badge: "badge-pending", text: "查询中…" };
     if (!p.total) return { cls: "stopped", badge: "badge-stopped", text: "无容器" };
     if (p.unmanaged) {
       return { cls: "running", badge: "badge-running", text: "未纳管 " + p.running + "/" + p.total };
@@ -270,7 +316,9 @@
     }
 
     var note = "";
-    if (!p.has_compose) {
+    if (p.state_pending) {
+      note = '<div class="card-note">正在查询容器状态…</div>';
+    } else if (!p.has_compose) {
       note = '<div class="card-note">该目录下没有 docker-compose.yml / compose.yml，不会被当作项目处理。</div>';
     } else if (p.state_error) {
       note = '<div class="card-note">状态查询失败：' + esc(p.state_error) + "</div>";

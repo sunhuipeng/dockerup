@@ -1,3 +1,6 @@
+/* hidden 属性优先级：确保 JS 设置 hidden 后组件一定不显示 */
+[hidden] { display: none !important; }
+
 :root {
   --bg: #f4f6fa;
   --bg-soft: #eef1f7;
@@ -328,6 +331,8 @@ body {
 .badge-running { background: var(--ok-soft); color: var(--ok); }
 .badge-stopped { background: var(--bg-soft); color: var(--muted); }
 .badge-warn { background: var(--warn-soft); color: var(--warn); }
+.badge-pending { background: var(--bg-soft); color: var(--text-soft); }
+.badge-pending .badge-dot { animation: pulse 1.2s infinite; }
 .badge-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .badge-running .badge-dot { animation: pulse 2.4s infinite; }
 @keyframes pulse {
