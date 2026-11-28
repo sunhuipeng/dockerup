@@ -69,6 +69,14 @@
     <span id="footerInfo">服务管理</span>
     <span class="dot-sep">·</span>
     <span id="footerTime"></span>
+    <span class="dot-sep">·</span>
+    <span id="footerAuto">自动刷新已关闭</span>
+    <span class="dot-sep">·</span>
+    <label class="footer-toggle" title="每次打开页面默认关闭，勾选后按下方间隔自动刷新">
+      <input type="checkbox" id="inputAutoRefresh" />自动刷新
+    </label>
+    <input type="number" class="footer-interval" id="inputRefreshInterval" min="10" max="3600" step="5" value="30" title="刷新间隔（秒，10~3600）" />
+    <span>秒</span>
   </footer>
 </div>
 

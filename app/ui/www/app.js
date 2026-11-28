@@ -15,10 +15,14 @@
     logsProject: "",
     logsContainer: "",
     ymlProject: "",
-    autoTimer: null,
     scanSeq: 0,
+    autoTimer: null,
+    autoRefresh: false,
+    refreshInterval: 30,
     busy: {}
   };
+
+  var REFRESH_STORAGE_KEY = "dockerup.refreshInterval";
 
   var ACTION_TEXT = {
     upgrade: "升级",
@@ -71,22 +75,99 @@
     }, kind === "err" ? 5200 : 3200);
   }
 
+  /* ---------------- 自动刷新设置（间隔存本地，开关每次打开都关闭） ---------------- */
+
+  function readRefreshInterval() {
+    try {
+      var value = parseInt(window.localStorage.getItem(REFRESH_STORAGE_KEY), 10);
+      if (isNaN(value)) return 30;
+      return Math.max(10, Math.min(3600, value));
+    } catch (e) {
+      return 30;
+    }
+  }
+
+  function writeRefreshInterval(value) {
+    try {
+      window.localStorage.setItem(REFRESH_STORAGE_KEY, String(value));
+    } catch (e) {
+      // 隐私模式下 localStorage 可能不可用，忽略即可
+    }
+  }
+
+  function applyAutoRefresh() {
+    if (state.autoTimer) {
+      clearInterval(state.autoTimer);
+      state.autoTimer = null;
+    }
+    $("inputAutoRefresh").checked = state.autoRefresh;
+    $("inputRefreshInterval").value = state.refreshInterval;
+    $("footerAuto").textContent = state.autoRefresh
+      ? "自动刷新已开启 · 每 " + state.refreshInterval + " 秒"
+      : "自动刷新已关闭";
+    if (!state.autoRefresh) return;
+    state.autoTimer = setInterval(function () {
+      if (document.hidden || state.taskId) return;
+      load(true);
+    }, state.refreshInterval * 1000);
+  }
+
   /* ---------------- 加载与渲染 ---------------- */
+
+  function applyStates(boot, states) {
+    var changed = false;
+    (boot.scan.projects || []).forEach(function (p) {
+      var s = states[p.name];
+      if (!s) return;
+      p.containers = s.containers || [];
+      p.running = s.running || 0;
+      p.total = s.total || 0;
+      p.unmanaged = !!s.unmanaged;
+      p.state_ok = !!s.ok;
+      p.state_error = s.error || "";
+      p.state_pending = false;
+      changed = true;
+    });
+    return changed;
+  }
 
   function load(silent) {
     var seq = ++state.scanSeq;
-    if (!silent) {
+    var hadBoot = !!state.boot;
+    if (!silent && !hadBoot) {
       $("basePath").textContent = "正在加载…";
     }
     return request("api/bootstrap")
       .then(function (data) {
         if (seq !== state.scanSeq) return;
-        state.boot = data;
-        render();
-        return fetchStates(seq);
+        if (!hadBoot) {
+          // 首次加载：先渲染项目骨架，再异步补齐状态
+          state.boot = data;
+          render();
+          return fetchStates(seq);
+        }
+        // 后续刷新：等状态数据到齐后一次性替换，不闪「查询中」
+        return request("api/states")
+          .then(function (statesData) {
+            if (seq !== state.scanSeq) return;
+            applyStates(data, statesData.states || {});
+            (data.scan.projects || []).forEach(function (p) {
+              if (p.has_compose) p.state_pending = false;
+            });
+            state.boot = data;
+            render();
+          })
+          .catch(function (err) {
+            if (seq !== state.scanSeq) return;
+            if (!silent) toast("刷新失败：" + err.message, "err");
+          });
       })
       .catch(function (err) {
         if (seq !== state.scanSeq) return;
+        if (hadBoot) {
+          if (!silent) toast("刷新失败：" + err.message, "err");
+          return;
+        }
         $("basePath").textContent = "无法连接后端服务";
         $("projectGrid").innerHTML = "";
         showEmpty("连接失败", err.message + "。请尝试在应用中心停止后重新启动本应用。", false);
@@ -98,22 +179,7 @@
     return request("api/states")
       .then(function (data) {
         if (seq !== state.scanSeq || !state.boot) return;
-        var projects = state.boot.scan.projects || [];
-        var states = data.states || {};
-        var changed = false;
-        projects.forEach(function (p) {
-          var s = states[p.name];
-          if (!s) return;
-          p.containers = s.containers || [];
-          p.running = s.running || 0;
-          p.total = s.total || 0;
-          p.unmanaged = !!s.unmanaged;
-          p.state_ok = !!s.ok;
-          p.state_error = s.error || "";
-          p.state_pending = false;
-          changed = true;
-        });
-        if (changed) render();
+        if (applyStates(state.boot, data.states || {})) render();
       })
       .catch(function (err) {
         if (seq !== state.scanSeq || !state.boot) return;
@@ -847,17 +913,25 @@
         navigator.clipboard.writeText(text).then(function () { toast("日志已复制", "ok"); });
       }
     });
+
+    $("inputAutoRefresh").addEventListener("change", function (e) {
+      state.autoRefresh = e.target.checked;
+      applyAutoRefresh();
+    });
+
+    $("inputRefreshInterval").addEventListener("change", function (e) {
+      var value = parseInt(e.target.value, 10);
+      if (isNaN(value)) value = 30;
+      state.refreshInterval = Math.max(10, Math.min(3600, value));
+      writeRefreshInterval(state.refreshInterval);
+      applyAutoRefresh();
+    });
   }
 
   /* ---------------- 启动 ---------------- */
 
+  state.refreshInterval = readRefreshInterval();
+  applyAutoRefresh();
   bind();
   load();
-
-  // 每 25 秒静默刷新一次状态
-  state.autoTimer = setInterval(function () {
-    if (document.hidden) return;
-    if (state.taskId) return;
-    load(true);
-  }, 25000);
 })();

@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.3"
 
 # 与原始 shell 脚本保持一致的 compose 文件探测顺序
 COMPOSE_CANDIDATES = [
